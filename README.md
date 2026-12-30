@@ -27,26 +27,32 @@ release tag cannot start core's `release.yml` in the copy.
 
 ```bash
 gh workflow run sync.yml -R KeelDream/keel-sync            # sync if the two differ
-gh workflow run sync.yml -R KeelDream/keel-sync -f full=true   # fetch and push regardless (tests both keys)
+gh workflow run sync.yml -R KeelDream/keel-sync -f full=true   # fetch and push regardless (tests both credentials)
 gh run list -R KeelDream/keel-sync --limit 5
 ```
 
 ## Credentials
 
-Two SSH deploy keys, each good for one repository, stored as Actions secrets of this repository:
+| Side | What | Stored here as | Access |
+|---|---|---|---|
+| Read core | Deploy key "KeelDream sync (read)" on `jglasskatz/keel` | secret `CORE_READ_KEY` | read-only, that one repository |
+| Write the copy | GitHub App owned by KeelDream, installed on `KeelDream/keel` only (Contents and Workflows: read and write) | variable `ORG_APP_CLIENT_ID`, secret `ORG_APP_KEY` | a token that lasts one hour, minted each run |
 
-| Secret | Deploy key on | Access |
-|---|---|---|
-| `CORE_READ_KEY` | `jglasskatz/keel` ("KeelDream sync (read)") | read |
-| `ORG_WRITE_KEY` | `KeelDream/keel` ("keel-sync (write)") | write |
+The app needs **Workflows** as well as **Contents** because core's `main` carries workflow files,
+and an app token may not push commits that touch them without it.
 
-To replace one: make a new key (`ssh-keygen -t ed25519 -N '' -f key`), add `key.pub` under the
-repository's **Settings → Deploy keys** (tick write access only for `KeelDream/keel`), store the
-private half with `gh secret set <SECRET> -R KeelDream/keel-sync < key`, delete the old deploy key
-and the local files.
+`ORG_APP_KEY` may be left unset if the app has a trust policy for this workflow (GitHub Actions
+OIDC, see the [action's README](https://github.com/actions/create-github-app-token#create-a-token-using-github-actions-oidc));
+the job already asks for `id-token: write`. That route has not been tried here.
 
-Anyone who can push to this repository can read both keys through a workflow. Keep write access
-here to the owner.
+To replace the app key: generate a new private key on the app's settings page, store it with
+`gh secret set ORG_APP_KEY -R KeelDream/keel-sync < key.pem`, delete the old key on the same page
+and the local file. To replace the deploy key: `ssh-keygen -t ed25519 -N '' -f key`, add `key.pub`
+under core's **Settings → Deploy keys** without write access, `gh secret set CORE_READ_KEY -R
+KeelDream/keel-sync < key`, delete the old deploy key and the local files.
+
+Anyone who can push to this repository can use both credentials through a workflow. Keep write
+access here to the owner.
 
 ## Cost
 

@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       full:
-        description: "Fetch and push even when both sides already look equal (tests both keys)"
+        description: "Fetch and push even when both sides already look equal (tests both credentials)"
         type: boolean
         default: false
 
@@ -24,44 +24,69 @@ concurrency:
   group: sync-keel
   cancel-in-progress: false
 
-# The job uses two deploy keys and nothing from the workflow token.
+# Nothing from the workflow's own token is used.
 permissions: {}
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      # Only for the app-token step when the app has no stored private key
+      # (it then proves which workflow is asking). Grants no repository access.
+      id-token: write
     env:
       CORE: git@github.com:jglasskatz/keel.git
-      ORG: git@github.com:KeelDream/keel.git
+      ORG: https://github.com/KeelDream/keel.git
     steps:
-      - name: Load the deploy keys
+      # Write side: a GitHub App installed on KeelDream/keel only. The token it
+      # mints lasts one hour and is revoked when the job ends. "workflows" is
+      # needed because core's main carries workflow files, and an app token may
+      # not push commits that touch them without it.
+      - name: Get a one-hour token for KeelDream/keel
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.ORG_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ORG_APP_KEY }}
+          owner: KeelDream
+          repositories: keel
+          permission-contents: write
+          permission-workflows: write
+
+      # Read side: a read-only deploy key on jglasskatz/keel. The app cannot
+      # cover it: a private app installs only on the account that owns it.
+      - name: Load the read-only key for core
         env:
           CORE_READ_KEY: ${{ secrets.CORE_READ_KEY }}
-          ORG_WRITE_KEY: ${{ secrets.ORG_WRITE_KEY }}
         run: |
           set -euo pipefail
           umask 077
           dir="$RUNNER_TEMP/ssh"
           mkdir -p "$dir"
           printf '%s\n' "$CORE_READ_KEY" > "$dir/core"
-          printf '%s\n' "$ORG_WRITE_KEY" > "$dir/org"
           # GitHub's published host key (https://api.github.com/meta, ssh_keys).
           # Pinned so the job never trusts whatever answers first.
           printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$dir/known_hosts"
-          # One key for each command: a deploy key belongs to one repository.
-          ssh="ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$dir/known_hosts"
-          echo "CORE_SSH=$ssh -i $dir/core" >> "$GITHUB_ENV"
-          echo "ORG_SSH=$ssh -i $dir/org" >> "$GITHUB_ENV"
+          echo "CORE_SSH=ssh -F /dev/null -i $dir/core -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$dir/known_hosts" >> "$GITHUB_ENV"
 
       - name: Sync main and release tags
         env:
           FULL: ${{ inputs.full }}
+          ORG_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
-          refs() { GIT_SSH_COMMAND="$1" git ls-remote "$2" 'refs/heads/main' 'refs/tags/v*' | sort -k2; }
-          core=$(refs "$CORE_SSH" "$CORE")
-          org=$(refs "$ORG_SSH" "$ORG")
+          export GIT_TERMINAL_PROMPT=0
+
+          # The app token goes in a request header for github.com, never in a
+          # URL or in the repository's config.
+          auth=$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          core_git() { GIT_SSH_COMMAND="$CORE_SSH" git "$@"; }
+          org_git() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" "$@"; }
+
+          core=$(core_git ls-remote "$CORE" 'refs/heads/main' 'refs/tags/v*' | sort -k2)
+          org=$(org_git ls-remote "$ORG" 'refs/heads/main' 'refs/tags/v*' | sort -k2)
           main=$(printf '%s\n' "$core" | awk '$2 == "refs/heads/main" { print substr($1, 1, 8) }')
 
           if [ "$core" = "$org" ] && [ "$FULL" != "true" ]; then
@@ -71,15 +96,15 @@ jobs:
 
           git init --quiet --bare relay.git
           cd relay.git
-          GIT_SSH_COMMAND="$CORE_SSH" git fetch --quiet --no-tags "$CORE" \
+          core_git fetch --quiet --no-tags "$CORE" \
             '+refs/heads/main:refs/heads/main' '+refs/tags/v*:refs/tags/v*'
           # No "+": a rejected push is the signal that the copy has diverged.
-          GIT_SSH_COMMAND="$ORG_SSH" git push --porcelain "$ORG" \
+          org_git push --porcelain "$ORG" \
             'refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' | tee push.txt
 
           moved=$(grep -c -E '^[ *]	' push.txt || true)
           echo "Synced KeelDream/keel to core main $main ($moved refs moved)." | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Remove the keys
+      - name: Remove the key
         if: always()
         run: rm -rf "$RUNNER_TEMP/ssh"
