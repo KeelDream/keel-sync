@@ -1,0 +1,85 @@
+name: Sync keel from core
+
+# Copies `main` and the `v*` release tags of jglasskatz/keel (core) to
+# KeelDream/keel, the organization's read-only copy. One direction only.
+#
+# It never forces. If KeelDream/keel holds a commit that core does not, the
+# push is rejected and this run fails, so a person settles the difference.
+# GitHub mails the failure to whoever last edited this file.
+
+on:
+  schedule:
+    # Hourly, off the top of the hour (GitHub delays runs scheduled at :00).
+    # Each run bills one minute of the organization's 2,000 free minutes a
+    # month, about 744 a month at this rate.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Fetch and push even when both sides already look equal (tests both keys)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-keel
+  cancel-in-progress: false
+
+# The job uses two deploy keys and nothing from the workflow token.
+permissions: {}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CORE: git@github.com:jglasskatz/keel.git
+      ORG: git@github.com:KeelDream/keel.git
+    steps:
+      - name: Load the deploy keys
+        env:
+          CORE_READ_KEY: ${{ secrets.CORE_READ_KEY }}
+          ORG_WRITE_KEY: ${{ secrets.ORG_WRITE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/ssh"
+          mkdir -p "$dir"
+          printf '%s\n' "$CORE_READ_KEY" > "$dir/core"
+          printf '%s\n' "$ORG_WRITE_KEY" > "$dir/org"
+          # GitHub's published host key (https://api.github.com/meta, ssh_keys).
+          # Pinned so the job never trusts whatever answers first.
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$dir/known_hosts"
+          # One key for each command: a deploy key belongs to one repository.
+          ssh="ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$dir/known_hosts"
+          echo "CORE_SSH=$ssh -i $dir/core" >> "$GITHUB_ENV"
+          echo "ORG_SSH=$ssh -i $dir/org" >> "$GITHUB_ENV"
+
+      - name: Sync main and release tags
+        env:
+          FULL: ${{ inputs.full }}
+        run: |
+          set -euo pipefail
+          refs() { GIT_SSH_COMMAND="$1" git ls-remote "$2" 'refs/heads/main' 'refs/tags/v*' | sort -k2; }
+          core=$(refs "$CORE_SSH" "$CORE")
+          org=$(refs "$ORG_SSH" "$ORG")
+          main=$(printf '%s\n' "$core" | awk '$2 == "refs/heads/main" { print substr($1, 1, 8) }')
+
+          if [ "$core" = "$org" ] && [ "$FULL" != "true" ]; then
+            echo "Already equal at main $main; nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git init --quiet --bare relay.git
+          cd relay.git
+          GIT_SSH_COMMAND="$CORE_SSH" git fetch --quiet --no-tags "$CORE" \
+            '+refs/heads/main:refs/heads/main' '+refs/tags/v*:refs/tags/v*'
+          # No "+": a rejected push is the signal that the copy has diverged.
+          GIT_SSH_COMMAND="$ORG_SSH" git push --porcelain "$ORG" \
+            'refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' | tee push.txt
+
+          moved=$(grep -c -E '^[ *]	' push.txt || true)
+          echo "Synced KeelDream/keel to core main $main ($moved refs moved)." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the keys
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh"
